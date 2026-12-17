@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
+import time
 from collections.abc import Mapping
 from http import HTTPStatus
-import logging
-import time
 from typing import Any
 from urllib.parse import urlencode
 
 import aiohttp
 import voluptuous as vol
-
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlowResult
 from homeassistant.helpers import config_entry_oauth2_flow, http
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -28,21 +28,23 @@ from .api_client import (
     InsufficientRoleError,
     api_error_for,
 )
-from .mcp_setup import mcp_supported
 from .const import (
     API_BASE_URL,
+    API_PATH_HOME,
     API_PATH_HOME_TUNNEL_TOKEN,
-    API_PATH_SA_ACCESS_TUNNEL_TOKEN,
-    API_PATH_SA_WORKSPACE_ACCESSES,
     API_PATH_ONBOARDING,
     API_PATH_ONBOARDING_OPTIONS,
-    CONF_SERVICE_KIND,
+    API_PATH_SA_ACCESS_TUNNEL_TOKEN,
+    API_PATH_SA_WORKSPACE_ACCESSES,
+    API_PATH_WORKSPACE_HOMES,
     CONF_HOME_ID,
     CONF_HOME_NAME,
     CONF_INSTANCE_LABEL,
     CONF_INSTANCE_UID,
     CONF_PRODUCT_TYPE,
+    CONF_SERVICE_KIND,
     CONF_SUBDOMAIN,
+    CONF_TRANSPORT,
     CONF_TUNNEL_ID,
     CONF_TUNNEL_TOKEN,
     CONF_WORKSPACE_ID,
@@ -57,15 +59,18 @@ from .const import (
     ERR_UNKNOWN,
     OAUTH2_CLIENT_ID,
     OAUTH2_DEVICE_AUTHORIZATION,
-    OAUTH2_SCOPES,
     OAUTH2_ONBOARDING_SCOPES,
+    OAUTH2_SCOPES,
     OAUTH2_TOKEN,
     PRODUCT_SECURITY_ACCESS,
     PRODUCT_SMART_HOME,
     SERVICE_REMOTE_ACCESS,
     SERVICE_REMOTE_ACCESS_MCP,
+    TRANSPORT_CLOUDFLARE,
+    TRANSPORT_WOOW_TUNNEL,
 )
 from .instance_identity import async_instance_identity
+from .mcp_setup import mcp_supported
 from .oauth2 import create_implementation
 from .oauth_callback_view import async_register_woow_callback_view
 
@@ -92,6 +97,19 @@ def _is_companion_app(user_agent: str) -> bool:
     return "Home Assistant/" in user_agent
 
 
+def _without_connector_secrets(data: dict[str, Any]) -> dict[str, Any]:
+    """Keep connector credentials out of both selections and OAuth updates."""
+    return {
+        key: value for key, value in data.items()
+        if key not in (CONF_TUNNEL_TOKEN, "client_config")
+    }
+
+
+def _transport(home: dict[str, Any]) -> str:
+    """Only an omitted transport is compatible with the original protocol."""
+    return home.get(CONF_TRANSPORT, TRANSPORT_CLOUDFLARE)
+
+
 def _home_in_use(home: dict[str, Any]) -> bool:
     """Return True unless the service is known to be free.
 
@@ -110,7 +128,8 @@ def _home_option_label(home: dict[str, Any]) -> str:
         suffix = "（已有其他 Home Assistant 連線）"
     else:
         suffix = ""
-    return home["name"] + suffix
+    brand = " · Woow Tunnel" if _transport(home) == TRANSPORT_WOOW_TUNNEL else ""
+    return home["name"] + brand + suffix
 
 
 class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
@@ -238,6 +257,11 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
             data.get("token", {}).get("token_type"),
             data.get("token", {}).get("expires_in"),
         )
+        # OAuth cannot select a different transport or replace the installation UID.
+        data = {
+            "auth_implementation": data["auth_implementation"],
+            "token": _without_connector_secrets(data["token"]),
+        }
         if self.source == SOURCE_REAUTH:
             _LOGGER.debug("Reauth complete; refreshing token on existing entry")
             return self.async_update_reload_and_abort(
@@ -481,6 +505,26 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
             ),
         )
 
+    async def _async_home_options(self, result: dict[str, Any]) -> list[dict[str, Any]]:
+        """Keep only eligible homes and resolve their immutable tunnel types."""
+        homes = [_without_connector_secrets(row) for row in result["homes"]]
+        # The service-first options DTO omits transport, even on Woow homes.
+        # Join by ID without expanding the workspace's role/plan-filtered choices.
+        # Old untyped options and catalog rows without transport retain CF.
+        missing = [h for h in homes if CONF_TRANSPORT not in h]
+        if missing and ("service_kind" in result or any("service_kind" in h for h in missing)):
+            path = API_PATH_WORKSPACE_HOMES.format(workspace_id=self._selected_workspace_id)
+            catalog = await self._async_api_request("GET", path)
+            by_id = {row["id"]: row for row in catalog["homes"]}
+            for home in missing:
+                row = by_id.get(home["id"])
+                if row is None:
+                    raise ApiError(409, "home_unavailable")
+                home[CONF_TRANSPORT] = _transport(row)
+                if row.get(CONF_SUBDOMAIN):
+                    home[CONF_SUBDOMAIN] = row[CONF_SUBDOMAIN]
+        return homes
+
     async def async_step_select_home(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -494,6 +538,8 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
                 if str(home["id"]) == selected:
                     self._onboarding_home = home
                     self._claim_confirmed = True
+                    if _transport(home) != TRANSPORT_CLOUDFLARE:
+                        return await self.async_step_onboarding_finish()
                     return await self.async_step_onboarding()
             errors["base"] = ERR_CANNOT_CONNECT
 
@@ -508,13 +554,15 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
                                    'workspace_id': self._selected_workspace_id})
                 path = f'{API_PATH_ONBOARDING_OPTIONS}?{query}'
                 data = await self._async_api_request("GET", path)
-                self._homes = data["homes"]
+                self._homes = await self._async_home_options(data)
                 _LOGGER.debug("Fetched %d home(s)", len(self._homes))
+            except InsufficientRoleError:
+                return self.async_abort(reason=ERR_INSUFFICIENT_ROLE)
             except AuthenticationError:
                 _LOGGER.warning("Authentication failed while fetching homes")
                 errors["base"] = ERR_INVALID_AUTH
-            except (ApiError, aiohttp.ClientError):
-                _LOGGER.exception("Failed to fetch homes")
+            except (ApiError, aiohttp.ClientError, TimeoutError):
+                _LOGGER.warning("Failed to fetch homes")
                 errors["base"] = ERR_CANNOT_CONNECT
             except Exception:
                 _LOGGER.exception("Unexpected error fetching homes")
@@ -526,12 +574,18 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
         if not self._homes:
             return await self.async_step_onboarding()
 
-        if len(self._homes) == 1 and not _home_in_use(self._homes[0]):
+        if (
+            len(self._homes) == 1
+            and _transport(self._homes[0]) == TRANSPORT_CLOUDFLARE
+            and not _home_in_use(self._homes[0])
+        ):
             self._onboarding_home = self._homes[0]
             return await self.async_step_onboarding()
 
-        # Several matching services, or one that another installation already
-        # uses, require an explicit choice.
+        return self._show_home_picker()
+
+    def _show_home_picker(self) -> ConfigFlowResult:
+        """Woow pairing always starts with a deliberate choice of home."""
         home_options = {
             str(home['id']): _home_option_label(home) for home in self._homes
         }
@@ -540,7 +594,6 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
             data_schema=vol.Schema(
                 {vol.Required("home"): vol.In(home_options)}
             ),
-            errors=errors,
         )
 
     async def async_step_onboarding(self, user_input=None) -> ConfigFlowResult:
@@ -580,23 +633,32 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
             workspace = result['workspace']
             self._selected_workspace_id = workspace['id']
             self._selected_workspace_name = workspace['name']
-            self._homes = result['homes']
+            self._homes = await self._async_home_options(result)
             # A concurrent request may have created several choices. Let the
             # user choose; never claim an arbitrary existing service.
             if len(self._homes) != 1:
                 return
             self._onboarding_home = self._homes[0]
         home = self._onboarding_home
+        if _transport(home) != TRANSPORT_CLOUDFLARE:
+            return
         if (home.get('subscription') or {}).get('trial_expired'):
             return  # The next step explains paid activation without reconnecting.
         await self._async_api_request(
             'POST', f"{API_PATH_ONBOARDING}/homes/{home['id']}/prepare")
         async with asyncio.timeout(300):
             while True:
-                result = await self._async_api_request('GET', f"/api/smarthome/homes/{home['id']}")
-                ready = result['home']
-                if ready['state'] == 'active':
-                    self._onboarding_home = ready
+                path = API_PATH_HOME.format(home_id=home["id"])
+                result = await self._async_api_request("GET", path)
+                ready = result["home"]
+                if (
+                    ready["id"] != home["id"]
+                    or ready.get("workspace_id", self._selected_workspace_id)
+                    != self._selected_workspace_id
+                ):
+                    raise ApiError(409, "home_mismatch")
+                if _transport(ready) != TRANSPORT_CLOUDFLARE or ready["state"] == "active":
+                    self._onboarding_home = _without_connector_secrets(ready)
                     return
                 if ready['state'] in ('suspended', 'deleting'):
                     raise ApiError(409, 'service_unavailable')
@@ -609,11 +671,29 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
         if self._onboarding_home is None:
             return await self.async_step_select_home()
         home = self._onboarding_home
-        if (home.get('subscription') or {}).get('trial_expired'):
-            return self.async_abort(reason='trial_expired')
+        transport = _transport(home)
+        if transport not in (TRANSPORT_CLOUDFLARE, TRANSPORT_WOOW_TUNNEL):
+            return self.async_abort(reason="unsupported_transport")
+        if (home.get("subscription") or {}).get("trial_expired"):
+            return self.async_abort(reason="trial_expired")
+        if transport == TRANSPORT_WOOW_TUNNEL:
+            if not self._claim_confirmed:
+                # A concurrent subscription can appear during legacy onboarding.
+                self._homes = [home]
+                return self._show_home_picker()
+            if (
+                _home_in_use(home)
+                or home.get("binding_conflict")
+                or home.get("woow_revoke_pending")
+            ):
+                return self.async_abort(reason="woow_bound")
+            if home.get("state") != "active":
+                return self.async_abort(reason="woow_not_ready")
         return await self._async_create_entry(
             product_type=PRODUCT_SMART_HOME,
-            instance_id=home['id'], instance_name=home['name'])
+            instance_id=home["id"],
+            instance_name=home["name"],
+        )
 
     async def async_step_select_access(
         self, user_input: dict[str, Any] | None = None
@@ -682,17 +762,17 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
         instance_id: int,
         instance_name: str,
     ) -> ConfigFlowResult:
-        """Fetch tunnel token and create the config entry for either product.
-
-        Smart Home and Security Access share the same shape (one entry per
-        instance). They differ only in the tunnel-token endpoint and whether a
-        subdomain is returned (Security Access has none).
-        """
+        """Save a Woow identity for setup, or claim a legacy tunnel token."""
         is_sa = product_type == PRODUCT_SECURITY_ACCESS
         # Namespace the SA unique_id so an access and a home with the same numeric
         # id never collide. Smart home keeps its plain id for backward compat.
         unique_id = f"sa_{instance_id}" if is_sa else str(instance_id)
-        error_step = "select_access" if is_sa else "select_home"
+        home = None if is_sa else self._onboarding_home
+        if home and home["id"] != instance_id:
+            return self.async_abort(reason=ERR_CANNOT_CONNECT)
+        transport = _transport(home or {})
+        if transport not in (TRANSPORT_CLOUDFLARE, TRANSPORT_WOOW_TUNNEL):
+            return self.async_abort(reason="unsupported_transport")
 
         _LOGGER.debug(
             "Creating config entry: product=%s, instance_id=%s, name=%s",
@@ -703,10 +783,31 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
         await self.async_set_unique_id(unique_id)
         self._abort_if_unique_id_configured()
 
-        _LOGGER.debug("Fetching tunnel token for %s %s", product_type, instance_id)
-        # #31：取權杖＝向平台宣告「這台 HA 要綁這個家」。帶上本機 uid，平台才
-        # 能在第二台來要同一個家時回 409 而不是再發一份權杖。
         this_uid, this_label = await async_instance_identity(self.hass)
+        data: dict[str, Any] = {
+            **self._oauth_data,
+            CONF_WORKSPACE_ID: self._selected_workspace_id,
+            CONF_WORKSPACE_NAME: self._selected_workspace_name,
+            CONF_PRODUCT_TYPE: product_type,
+            CONF_HOME_ID: instance_id,
+            CONF_HOME_NAME: instance_name,
+            CONF_INSTANCE_UID: this_uid,
+            CONF_INSTANCE_LABEL: this_label,
+        }
+        if not is_sa:
+            data[CONF_SERVICE_KIND] = self._service_kind or SERVICE_REMOTE_ACCESS
+        if transport == TRANSPORT_WOOW_TUNNEL:
+            if not isinstance(this_uid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", this_uid):
+                return self.async_abort(reason=ERR_UNKNOWN)
+            # Only async_setup_entry pairs this home and receives its configuration.
+            data[CONF_TRANSPORT] = transport
+            if home and home.get(CONF_SUBDOMAIN):
+                data[CONF_SUBDOMAIN] = home[CONF_SUBDOMAIN]
+            return self.async_create_entry(
+                title=instance_name, data=data, description_placeholders={"name": instance_name}
+            )
+
+        _LOGGER.debug("Fetching tunnel token for %s %s", product_type, instance_id)
         # `new_entry`: this claim comes from the setup flow, not from an entry that is
         # restarting or upgrading; `confirmed`: the user picked this service from a list.
         # The platform only refuses a new entry over a service an older installation
@@ -767,23 +868,12 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
             _LOGGER.exception("Unexpected error fetching tunnel token")
             return self.async_abort(reason=ERR_UNKNOWN)
 
-        data: dict[str, Any] = {
-            **self._oauth_data,
-            CONF_WORKSPACE_ID: self._selected_workspace_id,
-            CONF_WORKSPACE_NAME: self._selected_workspace_name,
-            CONF_PRODUCT_TYPE: product_type,
-            CONF_HOME_ID: instance_id,
-            CONF_HOME_NAME: instance_name,
-            CONF_TUNNEL_TOKEN: tunnel_data["tunnel_token"],
-            CONF_TUNNEL_ID: tunnel_data["tunnel_id"],
-            CONF_INSTANCE_UID: this_uid,
-            CONF_INSTANCE_LABEL: this_label,
-        }
+        data[CONF_TUNNEL_TOKEN] = tunnel_data["tunnel_token"]
+        data[CONF_TUNNEL_ID] = tunnel_data["tunnel_id"]
         # Security Access tunnel-token carries no subdomain; the hostname(s) are
         # derived live from the access routes by the coordinator.
         if not is_sa:
             data[CONF_SUBDOMAIN] = tunnel_data["subdomain"]
-            data[CONF_SERVICE_KIND] = self._service_kind or SERVICE_REMOTE_ACCESS
 
         # strings.json 的 create_entry.default 是 "Successfully connected to {name}"；
         # 不帶 placeholder 時 HA 前端的 formatjs 會把成功訊息換成 MISSING_VALUE 錯誤。
