@@ -251,8 +251,16 @@ def test_entry_retries_initial_failed_spawn_then_has_one_watcher(
         '_TUNNEL_RETRY_INITIAL': 0.03,
         '_TUNNEL_RETRY_MAX': 0.05,
         'CONF_TUNNEL_TOKEN': 'tunnel_token',
+        'CONF_TRANSPORT': 'transport',
+        'CONF_PRODUCT_TYPE': 'product_type',
+        'PRODUCT_SMART_HOME': 'smart_home',
+        'TRANSPORT_WOOW_TUNNEL': 'woow_tunnel',
+        'TRANSPORT_CLOUDFLARE': 'cloudflare',
     }
-    exec('from __future__ import annotations\n' + entry_source[start:end], namespace)
+    select = entry_source.index('def _uses_woow(')
+    after = entry_source.index('async def _woow_settings(', select)
+    exec('from __future__ import annotations\n' + entry_source[select:after]
+         + entry_source[start:end], namespace)
     entry = types.SimpleNamespace(data={'tunnel_token': 'synthetic-watchdog-token'})
 
     async def scenario():

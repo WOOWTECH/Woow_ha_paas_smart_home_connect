@@ -2,11 +2,22 @@
 
 > 上游是 Gitea `ha-components/woow_paas_smart_home`；GitHub `WOOWTECH/Woow_ha_paas_smart_home_connect` 是唯讀鏡像，由 `.gitea/workflows/mirror-to-github.yml`（main／tag 有變動時＋每 8 小時補推）用 GitHub 部署金鑰推過去，兩邊同一個 commit。PR 請開在 Gitea；鏡像只接受 fast-forward，不會強制覆寫 GitHub；經核准直接在 GitHub 發布時，必須同步回 Gitea，避免後續鏡像因分支差異失敗。
 
-這是 homeassitant custom component 會和 woow-paas-platform 整合
+## 從原生畫面配對 Woow Tunnel
 
-使用 Config entries 設定一個 woow paas smart home
-1. 和 woow-paas-platform 做 Oauth 串接，登入 woow-paas-platform
-2. 登入後，使用者會先選一個 workspace 再選一個 smart home ，然後就會回傳 Cloudflare Tunnel 讓 HA custom component Token 自動部署 cloudflared 進程。
+更新前請確認平台已支援智慧家庭的 Woow 配對 API、重連保護與專屬網域。平台管理員先在核准工作區開通智慧家庭，服務狀態需為啟用、尚未綁定。這個版本支援 Linux amd64 或 arm64，執行環境須允許 memfd 和子程序，並能連到 Home Assistant 本機 HTTP 的 `127.0.0.1:8123`。HA 本機若使用其他埠或 HTTPS，請先保留現有連線方式。不要為了配對關閉既有的加密保護。
+
+1. 在 Home Assistant 的「設定 → 裝置與服務」加入 woowtech PaaS Smart Home，登入自己的 PaaS 帳號。需要該工作區擁有者或管理員資格。安裝 HA 與公開網站的登入授權分開處理。
+2. 選工作區、智慧家庭和已開通的 Woow Tunnel 服務。第一次必須明確選擇。攝影機、NAS 和混合用途請改由原生平台申請私有連線。此元件不會替使用者加購 Cloudflare。
+3. 系統向平台認領綁定，從官方發行來源取得 frpc 0.72.0，核對檔案摘要。首次安裝需要能連到 GitHub 及其發行檔下載站。配對設定只在記憶體使用。設定項保留 OAuth 登入狀態、裝置身分和非機密的配對標記。
+4. 在狀態感測器確認已連線。關閉手機 Wi-Fi，以行動網路打開感測器顯示的 HTTPS 網址，確認看到自己的 HA 登入頁。登入後只操作指定的測試裝置，核對即時狀態和另一個畫面同步。若回報代理不受信任，請依下方指引檢查本機反向代理。
+5. 一般重開機會向平台確認原綁定。臨時停止在 HA 呼叫 `stop_tunnel`，恢復用 `start_tunnel`。停用或重載整合保留原綁定。換機請移除原整合，再到平台確認已解除綁定，才在新裝置重新配對。舊主機若離線，應由管理員在平台解除並確認舊憑證失效。若移除時平台暫時無法連線，請到平台檢查綁定與實際舊連線，不能只看本機已移除。
+6. 若已解綁、授權不足、回應無效或服務已停用，請在平台查核狀態。系統不會自動改走 Cloudflare。若平台回覆原綁定已失效，請確認服務用途與擁有人後再重新配對。
+
+### 相容性與測試
+
+舊有 Cloudflare 設定仍使用 cloudflared。Woow 的智慧家庭配對使用 `POST /api/smarthome/homes/{id}/woow-config`。重啟帶 `resume_only=1`，平台須在同一筆交易檢查持有人。移除時用原裝置識別碼呼叫 DELETE。受保護的訪客登入、Security Access 的平台代管路由和 Cloudflare 私有連線分別驗收。裝置端不會把 Woow 設定交給 cloudflared。
+
+本機可用 `python -B scripts/test_woow_config.py` 測試協定。程序測試可在 Linux 設定 `WOOW_FRPC_TEST_ARCHIVE` 為已下載的官方 Linux amd64 封裝，再執行 `python -B scripts/test_watchdog.py`。未提供檔案時會跳過一項真實執行檔測試，其餘案例仍會執行。
 
 ## Home Assistant 反向代理設定
 

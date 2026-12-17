@@ -6,7 +6,7 @@
       },
       "select_workspace": {
         "title": "選擇工作區",
-        "description": "選擇要使用的工作區。若裡面沒有所選類型的服務，會自動建立七天試用服務。",
+        "description": "請選擇工作區。Woow Tunnel 僅可連結已訂購的智慧家庭。支援七天試用的工作區若缺少所選服務，會自動建立試用服務。",
         "data": {
           "workspace": "工作區"
         }
@@ -20,7 +20,7 @@
       },
       "select_home": {
         "title": "選擇連線服務",
-        "description": "這裡只列出前面選定的服務類型。請選擇要連結這台 Home Assistant 的服務。",
+        "description": "請選擇要連結的服務。選擇 Woow Tunnel 會在設定完成後綁定這台 Home Assistant，並開放遠端存取。請確認本機使用連接埠 8123。",
         "data": {
           "home": "連線服務"
         }
@@ -38,7 +38,7 @@
       },
       "user": {
         "title": "選擇連線服務",
-        "description": "遠端存取：從外部連回 Home Assistant。遠端存取＋MCP：加上 AI 工具連線。登入後，若沒有工作區或所選服務，將自動建立並開始七天免費試用；到期暫停，不會自動收費。 選擇含 MCP 的服務後，系統會自動下載並啟用 woowtech MCP 套件；診斷資料中的 MCP URL 可供 AI 用戶端連線。",
+        "description": "遠端存取：從外部連回 Home Assistant。遠端存取＋MCP：加上 AI 工具連線。Woow Tunnel 須先在平台訂購智慧家庭。支援試用時，缺少的工作區與服務會自動建立，七天試用到期後暫停，不會自動收費。 選擇含 MCP 的服務後，系統會自動下載並啟用 woowtech MCP 套件；診斷資料中的 MCP URL 可供 AI 用戶端連線。",
         "data": {
           "service_kind": "服務類型"
         }
@@ -82,7 +82,10 @@
       "insufficient_role": "只有這個工作區的擁有者或管理員可以連線。請他們來設定這台 Home Assistant。",
       "onboarding_failed": "服務尚未完成開通。請稍後重新加入整合；已建立的工作區與服務會保留。也可到 [woowtech](https://aiot.woowtech.io/woow) 查看狀態。",
       "trial_expired": "七天試用已結束，服務已暫停。請到 [woowtech](https://aiot.woowtech.io/woow) 選擇付費方案後繼續使用，不會重新開啟試用。",
-      "mcp_ha_unsupported": "遠端存取＋MCP 需要 Home Assistant 2026.6.0 或更新版本。請先更新 HA；遠端存取仍可單獨使用。"
+      "mcp_ha_unsupported": "遠端存取＋MCP 需要 Home Assistant 2026.6.0 或更新版本。請先更新 HA；遠端存取仍可單獨使用。",
+      "unsupported_transport": "此服務使用不支援的通道類型。請回到平台確認服務，或改選其他智慧家庭。",
+      "woow_bound": "此 Woow Tunnel 已在使用中，或無法確認綁定狀態。請在平台確認並解除原有綁定，或選擇其他智慧家庭。",
+      "woow_not_ready": "此 Woow Tunnel 尚未啟用。請先在平台確認智慧家庭已開通且訂閱有效，再重新設定。"
     }
   },
   "entity": {

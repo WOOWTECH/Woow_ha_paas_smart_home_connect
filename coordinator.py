@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
 import logging
 import os
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from typing import Any
 
 import aiohttp
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -30,6 +29,7 @@ from .const import (
     ACCESS_RESET_RETRY_MAX,
     ACCESS_REVOCATION_DELAY,
     CONF_HOME_NAME,
+    CONF_TRANSPORT,
     DOMAIN,
     HA_MCP_DATA_WEBHOOK_ID,
     HA_MCP_DOMAIN,
@@ -38,10 +38,12 @@ from .const import (
     MCP_SUBSCRIPTION_VALUE,
     PRODUCT_SECURITY_ACCESS,
     PRODUCT_SMART_HOME,
+    TRANSPORT_WOOW_TUNNEL,
     UPDATE_INTERVAL,
     McpIntegrationState,
     TunnelStatus,
 )
+from .frpc_manager import FrpcManager
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -148,6 +150,7 @@ class TunnelStatusData:
     remote_status: str | None = None
     # status API 回 404：這個 SA／SH 已在平台上刪除（不是暫時錯誤）。
     instance_deleted: bool = False
+    require_remote_confirmation: bool = False
 
     @property
     def mcp_connect_url(self) -> str | None:
@@ -166,6 +169,8 @@ class TunnelStatusData:
     @property
     def is_connected(self) -> bool:
         """Derive connectivity from status."""
+        if self.require_remote_confirmation:
+            return self.status == TunnelStatus.CONNECTED
         return self.status in (TunnelStatus.CONNECTED, TunnelStatus.UNKNOWN)
 
     @property
@@ -184,7 +189,7 @@ class TunnelCoordinator(DataUpdateCoordinator[TunnelStatusData]):
         hass: HomeAssistant,
         *,
         api_client: WoowPaasApiClient,
-        tunnel_manager: CloudflaredManager,
+        tunnel_manager: CloudflaredManager | FrpcManager,
         instance_id: int | str,
         subdomain: str,
         config_entry: ConfigEntry,
@@ -202,6 +207,9 @@ class TunnelCoordinator(DataUpdateCoordinator[TunnelStatusData]):
         self._tunnel_manager = tunnel_manager
         self._instance_id = instance_id
         self._subdomain = subdomain
+        self.binding_released = False
+        self._bound_at: str | None = None
+        self._is_woow = getattr(config_entry, "data", {}).get(CONF_TRANSPORT) == TRANSPORT_WOOW_TUNNEL
         self._product_type = product_type
         # status API 回 404 ⇒ True；隧道重試迴圈與 start_tunnel service 會看它，
         # 不把 cloudflared 重新拉起來連一條已刪除的 tunnel。
@@ -278,7 +286,25 @@ class TunnelCoordinator(DataUpdateCoordinator[TunnelStatusData]):
                 remote_status = (data.get("tunnel_status") or "").lower()
                 # #270：僅 SH payload 帶 mcp（SA 的 to_dict 無此 key）；成功才覆寫。
                 mcp = data.get("mcp") or ""
-                access_revision = data.get("access_revision")
+                if self._is_woow:
+                    state = data.get("state")
+                    bound_at = data.get("bound_at")
+                    if self._bound_at is None and isinstance(bound_at, str) and bound_at:
+                        self._bound_at = bound_at
+                    if (data.get("transport") != TRANSPORT_WOOW_TUNNEL
+                            or (self._bound_at is not None and self._bound_at != bound_at)
+                            or data.get("binding_state") != "claimed"
+                            or data.get("woow_revoke_pending")):
+                        # No automatic claim on a later poll. A new owner may
+                        # have taken over this public address in the meantime.
+                        self.binding_released = True
+                    if self.binding_released:
+                        if not await self._tunnel_manager.stop_tunnel():
+                            raise UpdateFailed("Cannot confirm Woow Tunnel stopped")
+                        remote_status = TunnelStatus.DISCONNECTED
+                        mcp = ""
+                else:
+                    access_revision = data.get("access_revision")
         except AuthenticationError as err:
             raise ConfigEntryAuthFailed(
                 "Authentication failed while fetching tunnel status"
@@ -331,7 +357,10 @@ class TunnelCoordinator(DataUpdateCoordinator[TunnelStatusData]):
         if is_sa:
             subdomain_url = f"https://{routes[0].hostname}" if routes else ""
         else:
-            subdomain_url = f"https://{self._subdomain}" if self._subdomain else ""
+            subdomain_url = (
+                f"https://{self._subdomain}"
+                if self._subdomain and not self.binding_released else ""
+            )
 
         # #270：三態偵測。僅 Smart Home 且有 MCP 訂閱時才跑（避開無訂閱 home 的
         # executor 呼叫）。偵測與雲端 API 無關，故即使本輪 API 失敗（mcp 保留上一輪值）
@@ -343,7 +372,7 @@ class TunnelCoordinator(DataUpdateCoordinator[TunnelStatusData]):
                 # connect URL 與三態同源、同一輪算，兩顆 sensor 才不會有一輪的偏差
                 # （例如狀態已 RUNNING 但 URL 還是上一輪的 None）。
                 mcp_webhook_id = async_get_ha_mcp_webhook_id(self.hass)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 mcp_integration_state = None
                 mcp_webhook_id = None
                 _LOGGER.debug(
@@ -367,6 +396,7 @@ class TunnelCoordinator(DataUpdateCoordinator[TunnelStatusData]):
             mcp_integration_state=mcp_integration_state,
             mcp_webhook_id=mcp_webhook_id,
             remote_status=remote_status,
+            require_remote_confirmation=self._is_woow,
         )
 
     async def _async_mark_instance_deleted(self) -> TunnelStatusData:

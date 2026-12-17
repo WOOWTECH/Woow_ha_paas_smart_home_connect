@@ -39,6 +39,7 @@ API_PATH_WORKSPACES = "/api/smarthome/workspaces"
 API_PATH_WORKSPACE_HOMES = "/api/smarthome/workspaces/{workspace_id}/homes"
 API_PATH_HOME = "/api/smarthome/homes/{home_id}"
 API_PATH_HOME_TUNNEL_TOKEN = "/api/smarthome/homes/{home_id}/tunnel-token"
+API_PATH_HOME_WOOW_CONFIG = "/api/smarthome/homes/{home_id}/woow-config"
 API_PATH_HOME_STATUS = "/api/smarthome/homes/{home_id}/status"
 # 移除整合時把綁定讓出來（DELETE），讓下一台 HA 可以接這個家（平台 #1766）。
 API_PATH_HOME_TUNNEL_BINDING = "/api/smarthome/homes/{home_id}/tunnel-binding"
@@ -103,6 +104,9 @@ PRODUCT_SECURITY_ACCESS = "security_access"
 CONF_WORKSPACE_ID = "workspace_id"
 CONF_WORKSPACE_NAME = "workspace_name"
 CONF_PRODUCT_TYPE = "product_type"
+CONF_TRANSPORT = "transport"
+TRANSPORT_WOOW_TUNNEL = "woow_tunnel"
+TRANSPORT_CLOUDFLARE = "cloudflare"
 # CONF_HOME_ID / CONF_HOME_NAME hold the instance id/name for BOTH products.
 # For Security Access they hold the access id/name. The key name is kept for
 # backward compatibility with existing smart home entries and the service schema.

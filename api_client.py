@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from http import HTTPStatus
 import logging
+import re
+from http import HTTPStatus
 from typing import Any
 from urllib.parse import urlencode
 
 import aiohttp
-
 from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
 
 from .const import (
@@ -16,6 +16,7 @@ from .const import (
     API_PATH_HOME_STATUS,
     API_PATH_HOME_TUNNEL_BINDING,
     API_PATH_HOME_TUNNEL_TOKEN,
+    API_PATH_HOME_WOOW_CONFIG,
     API_PATH_SA_ACCESS,
     API_PATH_SA_ACCESS_STATUS,
     API_PATH_SA_ACCESS_TUNNEL_TOKEN,
@@ -28,6 +29,7 @@ from .const import (
     ERROR_INSUFFICIENT_ROLE,
     ERROR_NOT_FOUND,
 )
+from .woow_config import validate_origin, validate_response
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -185,6 +187,78 @@ class WoowPaasApiClient:
         path = API_PATH_HOME.format(home_id=home_id)
         data = await self._request("GET", path)
         return data["home"]
+
+    async def _woow_request(
+        self, method: str, home_id: int, instance_uid: str, *, resume_only: bool = False
+    ) -> dict[str, Any]:
+        # Unlike the legacy API, never include response text, detail, holder
+        # metadata or a redirected URL in exceptions that HA may log.
+        validate_origin(self._base_url)
+        if (
+            type(home_id) is not int
+            or not 0 < home_id <= 2_147_483_647
+            or not isinstance(instance_uid, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", instance_uid)
+            or type(resume_only) is not bool
+        ):
+            raise ValueError("Invalid Woow Tunnel identity")
+        path = API_PATH_HOME_WOOW_CONFIG.format(home_id=home_id)
+        path += _identity_query(instance_uid, "")
+        if resume_only:
+            path += "&resume_only=1"
+
+        try:
+            resp = await self._session.async_request(
+                method, f"{self._base_url}{path}", allow_redirects=False
+            )
+        except (aiohttp.ClientError, OSError, RuntimeError, ValueError):
+            # Raise outside the handler so even a chained transport error
+            # cannot expose the original authenticated request.
+            resp = None
+        if resp is None:
+            raise ApiError(503, "Woow Tunnel request failed")
+
+        try:
+            data = await resp.json()
+        except (aiohttp.ClientError, LookupError, OSError, RecursionError, ValueError):
+            data = None
+        if resp.status != HTTPStatus.OK:
+            code = data.get("error") if isinstance(data, dict) else None
+            if code not in (
+                ERROR_ALREADY_BOUND, ERROR_INSUFFICIENT_ROLE, ERROR_NOT_FOUND,
+                "unsupported_transport", "not_the_holder", "service_unavailable",
+                "invalid_instance_uid",
+            ):
+                code = "woow_request_failed"
+            raise api_error_for(resp.status, code, f"{resp.status} {code}")
+        if method == "DELETE":
+            if data != {"binding_state": "unbound"}:
+                raise ValueError("Invalid Woow Tunnel release response")
+            return data
+        return validate_response(data)
+
+    async def get_woow_config(
+        self,
+        home_id: int,
+        instance_uid: str,
+        instance_label: str = "",
+        *,
+        resume_only: bool = False,
+    ) -> dict[str, Any]:
+        """Claim or resume a Smart Home. The returned client_config is secret.
+
+        The server supplies the installation label. Keep the common calling
+        convention without sending the local home name in a query string.
+        """
+        return await self._woow_request(
+            "POST", home_id, instance_uid, resume_only=resume_only
+        )
+
+    async def release_woow_config(
+        self, home_id: int, instance_uid: str
+    ) -> dict[str, Any]:
+        """Release only the stored owner's claim after stopping the connector."""
+        return await self._woow_request("DELETE", home_id, instance_uid)
 
     async def get_tunnel_token(
         self,

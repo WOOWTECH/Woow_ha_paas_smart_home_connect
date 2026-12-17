@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
-import logging
 
 import aiohttp
 import voluptuous as vol
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import (
     HomeAssistant,
@@ -21,11 +20,16 @@ from homeassistant.core import (
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryError,
+    ConfigEntryNotReady,
     HomeAssistantError,
 )
 from homeassistant.helpers import (
     config_entry_oauth2_flow,
+)
+from homeassistant.helpers import (
     config_validation as cv,
+)
+from homeassistant.helpers import (
     issue_registry as ir,
 )
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -51,6 +55,7 @@ from .const import (
     CONF_INSTANCE_UID,
     CONF_PRODUCT_TYPE,
     CONF_SUBDOMAIN,
+    CONF_TRANSPORT,
     CONF_TUNNEL_ID,
     CONF_TUNNEL_TOKEN,
     CONF_WORKSPACE_ID,
@@ -63,8 +68,11 @@ from .const import (
     SERVICE_GET_STATUS,
     SERVICE_START_TUNNEL,
     SERVICE_STOP_TUNNEL,
+    TRANSPORT_CLOUDFLARE,
+    TRANSPORT_WOOW_TUNNEL,
 )
 from .coordinator import TunnelCoordinator, instance_deleted_issue_id
+from .frpc_manager import FrpcManager
 from .instance_identity import async_instance_identity
 from .mcp_setup import async_manage_mcp
 from .oauth2 import create_implementation
@@ -96,10 +104,11 @@ class WoowRuntimeData:
     """Runtime data stored in entry.runtime_data for each config entry."""
 
     api_client: WoowPaasApiClient
-    tunnel_manager: CloudflaredManager
+    tunnel_manager: CloudflaredManager | FrpcManager
     coordinator: TunnelCoordinator
     session: OAuth2Session
     unsub_tunnel_status: Callable[[], None] | None = None
+    start_task: asyncio.Task[None] | None = None
 
 
 def _find_entry_and_data(
@@ -145,6 +154,63 @@ def _find_entry_and_data(
     return matches[0]
 
 
+def _uses_woow(entry: WoowConfigEntry) -> bool:
+    """Select the persisted transport. Only older entries omit it."""
+    transport = entry.data.get(CONF_TRANSPORT, TRANSPORT_CLOUDFLARE)
+    product = entry.data.get(CONF_PRODUCT_TYPE, PRODUCT_SMART_HOME)
+    if transport == TRANSPORT_CLOUDFLARE:
+        return False
+    if transport != TRANSPORT_WOOW_TUNNEL or product != PRODUCT_SMART_HOME:
+        raise ConfigEntryError("Unsupported tunnel transport for this service")
+    return True
+
+
+async def _woow_settings(
+    entry: WoowConfigEntry, client: WoowPaasApiClient, *, resume: bool
+) -> tuple[str, str]:
+    """Get a fresh in-memory config. Never retry a resume as a claim."""
+    uid = entry.data.get(CONF_INSTANCE_UID)
+    if not uid:
+        raise ConfigEntryError("Woow Tunnel requires an installation identity")
+    home_id = entry.data[CONF_HOME_ID]
+    try:
+        if resume:
+            # Older platform builds ignored resume_only. Check their state too.
+            home = await client.get_home(home_id)
+            if (home.get("transport") != TRANSPORT_WOOW_TUNNEL
+                    or home.get("binding_state") != "claimed"
+                    or home.get("woow_revoke_pending")):
+                raise ConfigEntryError("Woow Tunnel was released. Pair this home again.")
+            if home.get("state") == "suspended":
+                raise ConfigEntryNotReady("Woow Tunnel is suspended")
+        info = await client.get_woow_config(home_id, uid, resume_only=resume)
+        hostname = info["public_url"].removeprefix("https://")
+        prefix = entry.data.get(CONF_SUBDOMAIN)
+        if prefix and prefix not in (hostname, hostname.partition(".")[0]):
+            raise ConfigEntryError("Woow Tunnel address changed. Check the selected home.")
+        return info["client_config"], hostname
+    except InsufficientRoleError:
+        raise ConfigEntryError("Workspace owner or administrator required") from None
+    except AuthenticationError:
+        raise ConfigEntryAuthFailed("Woow Tunnel authorization failed") from None
+    except ApiError as err:
+        if err.status >= 500 or err.status in (408, 429):
+            raise ConfigEntryNotReady("Woow Tunnel temporarily unavailable") from None
+        raise ConfigEntryError("Woow Tunnel pairing refused. Check the binding in PaaS.") from None
+    except (aiohttp.ClientError, TimeoutError):
+        raise ConfigEntryNotReady("Cannot contact the Woow Tunnel service") from None
+    except (KeyError, ValueError, TypeError, AttributeError):
+        raise ConfigEntryError("Invalid Woow Tunnel configuration") from None
+
+
+async def _cancel_initial_start(runtime: WoowRuntimeData) -> None:
+    """A stop requested during download must cancel the pending retry too."""
+    task = runtime.start_task
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up the Woow PaaS Smart Home component."""
     config_entry_oauth2_flow.async_register_implementation(
@@ -159,12 +225,6 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             hass, home_id, call.data.get("product_type")
         )
 
-        tunnel_token = entry.data.get(CONF_TUNNEL_TOKEN)
-        if not tunnel_token:
-            raise HomeAssistantError(
-                f"No tunnel token for home_id={home_id}"
-            )
-
         if runtime_data.coordinator.instance_deleted:
             raise HomeAssistantError(
                 f"home_id={home_id} has been deleted on the Woow PaaS platform; "
@@ -172,13 +232,26 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             )
 
         manager = runtime_data.tunnel_manager
+        if _uses_woow(entry):
+            if runtime_data.coordinator.binding_released:
+                raise HomeAssistantError("Woow Tunnel was released. Pair this home again.")
+            await _cancel_initial_start(runtime_data)
+            tunnel_token, _ = await _woow_settings(entry, runtime_data.api_client, resume=True)
+        else:
+            tunnel_token = entry.data.get(CONF_TUNNEL_TOKEN)
+            if not tunnel_token:
+                raise HomeAssistantError(f"No tunnel token for home_id={home_id}")
         if not await manager.ensure_binary():
-            raise HomeAssistantError("Failed to download cloudflared binary")
+            raise HomeAssistantError("Tunnel connector unavailable")
 
+        if _uses_woow(entry) and (
+            runtime_data.coordinator.binding_released or runtime_data.coordinator.instance_deleted
+        ):
+            raise HomeAssistantError("Woow Tunnel is no longer bound")
         started = await manager.start_tunnel(tunnel_token)
         runtime_data.coordinator.async_update_local_status()
         if not started:
-            raise HomeAssistantError("Failed to start cloudflared tunnel")
+            raise HomeAssistantError("Failed to start tunnel")
 
     async def _handle_stop_tunnel(call: ServiceCall) -> None:
         """Handle stop_tunnel service call."""
@@ -187,10 +260,11 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             hass, home_id, call.data.get("product_type")
         )
 
+        await _cancel_initial_start(runtime_data)
         stopped = await runtime_data.tunnel_manager.stop_tunnel()
         runtime_data.coordinator.async_update_local_status()
         if not stopped:
-            raise HomeAssistantError("Failed to stop cloudflared tunnel")
+            raise HomeAssistantError("Failed to stop tunnel")
 
     async def _handle_get_status(call: ServiceCall) -> ServiceResponse:
         """Handle get_status service call."""
@@ -238,10 +312,12 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 async def _async_start_tunnel_with_retry(
     entry: WoowConfigEntry,
-    tunnel_manager: CloudflaredManager,
+    tunnel_manager: CloudflaredManager | FrpcManager,
     product_type: str,
     instance_id: int | str,
     is_deleted: Callable[[], bool] = lambda: False,
+    *,
+    woow_config: str | None = None,
 ) -> None:
     """把隧道拉起來，失敗就退避重試，直到成功（或工作被取消）。
 
@@ -275,9 +351,9 @@ async def _async_start_tunnel_with_retry(
             )
             return
         try:
-            # 缺 token 是設定問題不是網路問題，重試永遠不會好——直接放棄，並且講清楚
-            # 要怎麼修，不要讓它混在網路重試裡被稀釋掉。
-            tunnel_token = entry.data.get(CONF_TUNNEL_TOKEN)
+            tunnel_token = (
+                woow_config if _uses_woow(entry) else entry.data.get(CONF_TUNNEL_TOKEN)
+            )
             if not tunnel_token:
                 _LOGGER.error(
                     "No tunnel token stored for %s %s; the tunnel cannot start. "
@@ -287,25 +363,24 @@ async def _async_start_tunnel_with_retry(
                 )
                 return
 
-            if await tunnel_manager.ensure_binary() and await (
-                tunnel_manager.start_tunnel(tunnel_token)
-            ):
+            if (await tunnel_manager.ensure_binary()
+                    and (woow_config is None or not is_deleted())
+                    and await tunnel_manager.start_tunnel(tunnel_token)):
                 if attempt > 1:
                     _LOGGER.info(
-                        "cloudflared tunnel for %s %s started on attempt %s",
+                        "Tunnel for %s %s started on attempt %s",
                         product_type,
                         instance_id,
                         attempt,
                     )
                 return
-            reason = "cloudflared binary unavailable or tunnel failed to start"
+            reason = "Connector unavailable or tunnel failed to start"
         except asyncio.CancelledError:
             # HA 關機或卸載 config entry 會取消這個工作——那是正常結束，不是失敗，
             # 不可以吞掉後繼續重試（會攔住 HA 關機）。
             raise
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("Tunnel bring-up attempt %s raised", attempt, exc_info=True)
-            reason = str(err) or type(err).__name__
+            reason = type(err).__name__
 
         _LOGGER.warning(
             "Tunnel bring-up for %s %s failed (attempt %s): %s. "
@@ -326,10 +401,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: WoowConfigEntry) -> bool
     session = OAuth2Session(hass, entry, implementation)
 
     api_client = WoowPaasApiClient(session, API_BASE_URL)
-    tunnel_manager = CloudflaredManager(hass)
+    is_woow = _uses_woow(entry)
 
     product_type: str = entry.data.get(CONF_PRODUCT_TYPE, PRODUCT_SMART_HOME)
-    is_sa = product_type == PRODUCT_SECURITY_ACCESS
     instance_id: int = entry.data[CONF_HOME_ID]
 
     # #31 第一道（純本機，不靠平台）：這個 entry 是哪一台 HA 建的？
@@ -354,12 +428,86 @@ async def async_setup_entry(hass: HomeAssistant, entry: WoowConfigEntry) -> bool
         raise ConfigEntryError(
             f"This configuration belongs to another Home Assistant installation "
             f"({entry.data.get(CONF_INSTANCE_LABEL) or bound_uid}). Two "
-            f"installations must not share one tunnel: Cloudflare would send "
+            f"installations must not share one tunnel. The proxy could send "
             f"requests to whichever answers first, so the public address would "
             f"reach the wrong machine about half the time. Remove this entry and "
             f"add the Smart Home that belongs to this machine."
         )
 
+    woow_config = None
+    subdomain = entry.data.get(CONF_SUBDOMAIN, "")
+    if is_woow:
+        if hass.config.api is None or hass.config.api.port != 8123 or hass.config.api.use_ssl:
+            raise ConfigEntryError("Woow Tunnel requires local Home Assistant HTTP on port 8123")
+        tunnel_manager = FrpcManager(hass, entry.entry_id)
+        woow_config, subdomain = await _woow_settings(
+            entry, api_client, resume=bool(entry.data.get("woow_paired"))
+        )
+        # No connector secrets in HA storage, logs, sensors or service responses.
+        new_data = {k: v for k, v in entry.data.items()
+                    if k not in (CONF_TUNNEL_TOKEN, CONF_TUNNEL_ID, "client_config")}
+        new_data["woow_paired"] = True
+        if new_data != entry.data:
+            hass.config_entries.async_update_entry(entry, data=new_data)
+    else:
+        tunnel_manager = CloudflaredManager(hass)
+        await _refresh_cloudflare(hass, entry, api_client, product_type, instance_id, this_uid, this_label)
+        subdomain = entry.data.get(CONF_SUBDOMAIN, "")
+
+    coordinator = TunnelCoordinator(
+        hass,
+        api_client=api_client,
+        tunnel_manager=tunnel_manager,
+        instance_id=instance_id,
+        subdomain=subdomain,
+        config_entry=entry,
+        product_type=product_type,
+    )
+    await coordinator.async_config_entry_first_refresh()
+
+    # Start tunnel in background (non-blocking)
+    start_task = entry.async_create_background_task(
+        hass,
+        _async_start_tunnel_with_retry(
+            entry,
+            tunnel_manager,
+            product_type,
+            instance_id,
+            lambda: coordinator.instance_deleted or (is_woow and coordinator.binding_released),
+            woow_config=woow_config,
+        ),
+        f"woow_tunnel_start_{entry.entry_id}",
+    )
+
+    entry.runtime_data = WoowRuntimeData(
+        api_client=api_client,
+        start_task=start_task if is_woow else None,
+        tunnel_manager=tunnel_manager,
+        coordinator=coordinator,
+        session=session,
+        unsub_tunnel_status=tunnel_manager.async_add_state_listener(
+            coordinator.async_update_local_status
+        ),
+    )
+
+    # Forward entry setup to sensor platform
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    if product_type == PRODUCT_SMART_HOME:
+        entry.async_create_background_task(
+            hass, async_manage_mcp(hass, entry, coordinator),
+            f"woow_mcp_setup_{entry.entry_id}",
+        )
+
+    return True
+
+
+async def _refresh_cloudflare(
+    hass: HomeAssistant, entry: WoowConfigEntry, api_client: WoowPaasApiClient,
+    product_type: str, instance_id: int, this_uid: str, this_label: str,
+) -> None:
+    """Refresh only existing Cloudflare Smart Home and Security Access entries."""
+    is_sa = product_type == PRODUCT_SECURITY_ACCESS
     # Re-fetch tunnel token on startup to ensure freshness
     try:
         if is_sa:
@@ -410,57 +558,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: WoowConfigEntry) -> bool
         raise ConfigEntryAuthFailed(
             "Authentication failed during tunnel token refresh"
         ) from err
-    except (ApiError, aiohttp.ClientError, TimeoutError):
+    except (ApiError, aiohttp.ClientError, TimeoutError) as err:
+        if isinstance(err, ApiError) and err.status == HTTPStatus.CONFLICT:
+            raise ConfigEntryError("Tunnel binding or transport changed") from None
         _LOGGER.warning(
             "Failed to refresh tunnel token on startup due to transient error, "
             "using cached token",
             exc_info=True,
         )
-
-    coordinator = TunnelCoordinator(
-        hass,
-        api_client=api_client,
-        tunnel_manager=tunnel_manager,
-        instance_id=instance_id,
-        subdomain=entry.data.get(CONF_SUBDOMAIN, ""),
-        config_entry=entry,
-        product_type=product_type,
-    )
-    await coordinator.async_config_entry_first_refresh()
-
-    entry.runtime_data = WoowRuntimeData(
-        api_client=api_client,
-        tunnel_manager=tunnel_manager,
-        coordinator=coordinator,
-        session=session,
-        unsub_tunnel_status=tunnel_manager.async_add_state_listener(
-            coordinator.async_update_local_status
-        ),
-    )
-
-    # Start tunnel in background (non-blocking)
-    entry.async_create_background_task(
-        hass,
-        _async_start_tunnel_with_retry(
-            entry,
-            tunnel_manager,
-            product_type,
-            instance_id,
-            lambda: coordinator.instance_deleted,
-        ),
-        f"woow_tunnel_start_{entry.entry_id}",
-    )
-
-    # Forward entry setup to sensor platform
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
-    if product_type == PRODUCT_SMART_HOME:
-        entry.async_create_background_task(
-            hass, async_manage_mcp(hass, entry, coordinator),
-            f"woow_mcp_setup_{entry.entry_id}",
-        )
-
-    return True
 
 
 async def async_unload_entry(
@@ -468,6 +573,8 @@ async def async_unload_entry(
 ) -> bool:
     """Unload a Woow PaaS Smart Home config entry."""
     async def unload() -> bool:
+        if getattr(entry.runtime_data, "start_task", None) is not None:
+            await _cancel_initial_start(entry.runtime_data)
         # Finish a pending access reset before stopping its connector.
         await entry.runtime_data.coordinator.async_cancel_access_reset()
         if not await entry.runtime_data.tunnel_manager.stop_tunnel():
@@ -511,7 +618,9 @@ async def async_remove_entry(
         for e in hass.config_entries.async_entries(DOMAIN)
         if e.entry_id != entry.entry_id
     ]
-    if not remaining:
+    if entry.data.get(CONF_TRANSPORT) == TRANSPORT_WOOW_TUNNEL:
+        await FrpcManager(hass, entry.entry_id).cleanup_binary()
+    elif not remaining:
         tunnel_manager = CloudflaredManager(hass)
         await tunnel_manager.cleanup_binary()
 
@@ -546,7 +655,14 @@ async def _async_release_platform_binding(
         implementation = await async_get_config_entry_implementation(hass, entry)
         client = WoowPaasApiClient(OAuth2Session(hass, entry, implementation),
                                    API_BASE_URL)
-        if product_type == PRODUCT_SECURITY_ACCESS:
+        if _uses_woow(entry):
+            if not entry.data.get("woow_paired") or not instance_uid:
+                return
+            current_uid, _ = await async_instance_identity(hass)
+            if current_uid != instance_uid:
+                return
+            await client.release_woow_config(instance_id, instance_uid)
+        elif product_type == PRODUCT_SECURITY_ACCESS:
             await client.release_access_tunnel_binding(instance_id, instance_uid)
         else:
             await client.release_tunnel_binding(instance_id, instance_uid)
@@ -556,7 +672,7 @@ async def _async_release_platform_binding(
             "%s %s. The binding stays on the platform, so another Home Assistant "
             "cannot connect to it until somebody releases it in the WOOW PaaS "
             "portal (the smart home's \"Release binding\" action)",
-            product_type, instance_id, exc_info=True,
+            product_type, instance_id,
         )
 
 

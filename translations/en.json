@@ -6,7 +6,7 @@
       },
       "select_workspace": {
         "title": "Select Workspace",
-        "description": "Choose a workspace. If it has no service of the selected type, a seven-day trial will be created.",
+        "description": "Choose a workspace. Woow Tunnel requires an existing Smart Home. Where trials are supported, a missing service starts a seven-day trial.",
         "data": {
           "workspace": "Workspace"
         }
@@ -20,7 +20,7 @@
       },
       "select_home": {
         "title": "Choose a connection service",
-        "description": "Only services of your selected type are shown. Choose the one to connect to this Home Assistant.",
+        "description": "Choose a service. Selecting Woow Tunnel pairs this Home Assistant and enables remote access during setup. Make sure Home Assistant listens on port 8123.",
         "data": {
           "home": "Connection service"
         }
@@ -38,7 +38,7 @@
       },
       "user": {
         "title": "Choose a connection service",
-        "description": "Remote access connects you to Home Assistant from anywhere. Remote access + MCP also connects AI tools. After sign-in, missing workspaces and services are created with a seven-day trial. The trial pauses at expiry; paid use requires your choice. Choosing MCP automatically downloads and enables the woowtech MCP component. Its connection URL appears under device diagnostics.",
+        "description": "Remote access connects you to Home Assistant from anywhere. Remote access + MCP also connects AI tools. Woow Tunnel requires an existing Smart Home. Where supported, missing workspaces and services are created with a seven-day trial. The trial pauses at expiry; paid use requires your choice. Choosing MCP automatically downloads and enables the woowtech MCP component. Its connection URL appears under device diagnostics.",
         "data": {
           "service_kind": "Service type"
         }
@@ -82,7 +82,10 @@
       "insufficient_role": "Only owners and admins of this workspace can connect it. Ask one of them to set up this Home Assistant.",
       "onboarding_failed": "Setup has not finished. Try adding the integration again shortly; existing records are kept. Check the service in [woowtech](https://aiot.woowtech.io/woow).",
       "trial_expired": "The seven-day trial has ended. Choose a paid plan in [woowtech](https://aiot.woowtech.io/woow) to continue. Reconnecting does not restart the trial.",
-      "mcp_ha_unsupported": "Remote access + MCP requires Home Assistant 2026.6.0 or newer. Update HA first, or use remote access by itself."
+      "mcp_ha_unsupported": "Remote access + MCP requires Home Assistant 2026.6.0 or newer. Update HA first, or use remote access by itself.",
+      "unsupported_transport": "This service uses an unsupported tunnel type. Check the service in the portal or choose another Smart Home.",
+      "woow_bound": "This Woow Tunnel is in use or its binding could not be verified. Check the binding in the portal and release it before switching installations, or choose another Smart Home.",
+      "woow_not_ready": "This Woow Tunnel is not active. Check that your Smart Home is provisioned and its subscription is active before trying again."
     }
   },
   "entity": {
