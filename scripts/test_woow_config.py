@@ -167,6 +167,29 @@ class TestClient(unittest.IsolatedAsyncioTestCase):
             self.session.async_request.assert_awaited_with("DELETE", self.url, allow_redirects=False)
         self.assertEqual(self.session.async_request.await_count, 3)
 
+    async def test_claim_and_resume_reject_direct_or_extra_camera_proxy(self):
+        """A camera viewed through HA needs no separate connector target."""
+        home = fixture(self.origin)
+        text = home["client_config"]
+        camera = text.replace("127.0.0.1", "192.0.2.10").replace("8123", "554")
+        _, separator, proxy = camera.partition("[[proxies]]")
+        for kind, config_text in (
+            ("camera_address", text.replace("127.0.0.1", "192.0.2.10")),
+            ("camera_port", text.replace("8123", "554")),
+            ("extra_proxy", text + separator + proxy.replace(NAME, "camera")),
+        ):
+            for resume in (False, True):
+                with self.subTest(kind=kind, resume=resume):
+                    self.session.async_request.reset_mock()
+                    self.response.json.return_value = {**home, "client_config": config_text}
+                    with self.assertRaises(ValueError) as caught:
+                        await self.client.get_woow_config(7, "HA_1-test", resume_only=resume)
+                    self.assertNotIn(SECRET, str(caught.exception))
+                    url = self.url + ("&resume_only=1" if resume else "")
+                    self.session.async_request.assert_awaited_once_with(
+                        "POST", url, allow_redirects=False
+                    )
+
     async def test_reject_invalid_request_before_oauth(self):
         for invalid in ("", None, "abc\n", "x" * 65, "臺", "a&resume_only=1"):
             with self.assertRaises(ValueError):

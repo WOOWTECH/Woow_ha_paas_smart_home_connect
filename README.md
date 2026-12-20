@@ -6,26 +6,36 @@
 
 更新前請確認平台已支援智慧家庭的 Woow 配對 API、重連保護與專屬網域。平台管理員先在核准工作區開通智慧家庭，服務狀態需為啟用、尚未綁定。這個版本支援 Linux amd64 或 arm64，執行環境須允許 memfd 和子程序，並能連到 Home Assistant 本機 HTTP 的 `127.0.0.1:8123`。HA 本機若使用其他埠或 HTTPS，請先保留現有連線方式。不要為了配對關閉既有的加密保護。
 
+**智慧家庭包含已整合到 HA 的攝影機。** 由 HA 的 HTTP 服務提供的快照或串流可沿用 HA 隧道，無須為每台攝影機另配對。實際能否播放取決於攝影機整合與串流方式。此元件只建立一條指向 `127.0.0.1:8123` 的 HTTP 代理，不會直接公開攝影機管理頁、轉送 RTSP 或另開 WebRTC 媒體埠，也不會替 NAS 或其他內網服務新增代理。
+
 1. 在 Home Assistant 的「設定 → 裝置與服務」加入 woowtech PaaS Smart Home，登入自己的 PaaS 帳號。需要該工作區擁有者或管理員資格。安裝 HA 與公開網站的登入授權分開處理。
-2. 選工作區、智慧家庭和已開通的 Woow Tunnel 服務。第一次必須明確選擇。攝影機、NAS 和混合用途請改由原生平台申請私有連線。此元件不會替使用者加購 Cloudflare。
+2. 選擇工作區，再選名稱旁標有「Woow Tunnel」的智慧家庭。即使只有一個選項，也要手動選取。此元件不會替使用者加購 Cloudflare。
 3. 系統向平台認領綁定，從官方發行來源取得 frpc 0.72.0，核對檔案摘要。首次安裝需要能連到 GitHub 及其發行檔下載站。配對設定只在記憶體使用。設定項保留 OAuth 登入狀態、裝置身分和非機密的配對標記。
-4. 在狀態感測器確認已連線。關閉手機 Wi-Fi，以行動網路打開感測器顯示的 HTTPS 網址，確認看到自己的 HA 登入頁。登入後只操作指定的測試裝置，核對即時狀態和另一個畫面同步。若回報代理不受信任，請依下方指引檢查本機反向代理。
-5. 一般重開機會向平台確認原綁定。臨時停止在 HA 呼叫 `stop_tunnel`，恢復用 `start_tunnel`。停用或重載整合保留原綁定。換機請移除原整合，再到平台確認已解除綁定，才在新裝置重新配對。舊主機若離線，應由管理員在平台解除並確認舊憑證失效。若移除時平台暫時無法連線，請到平台檢查綁定與實際舊連線，不能只看本機已移除。
-6. 若已解綁、授權不足、回應無效或服務已停用，請在平台查核狀態。系統不會自動改走 Cloudflare。若平台回覆原綁定已失效，請確認服務用途與擁有人後再重新配對。
+4. 在「Tunnel 狀態」確認「已連線」。關閉手機 Wi-Fi，以行動網路打開「Tunnel 網址」顯示的 HTTPS 網址，確認看到自己的 HA 登入頁。登入後只操作指定的測試裝置，核對即時狀態和另一個畫面同步。若需查看攝影機，請在 HA 內分別確認快照更新和即時影像播放。若回報代理不受信任，請依下方指引檢查本機反向代理。
+5. 若已解綁、授權不足、回應無效或服務已停用，請在平台查核狀態。系統不會自動改走 Cloudflare。若原綁定已失效，請確認服務用途與擁有人後再重新配對。
+
+### 重連與撤銷
+
+- **暫停與恢復**　臨時停止請在 HA 呼叫 `stop_tunnel`，恢復用 `start_tunnel`。停用或重載整合會保留原綁定。
+- **重啟 HA、重載整合或手動啟動**　已配對的設定項會先查詢原綁定，通過檢查再以 `resume_only=1` 取得設定。若平台拒絕重連，整合不會改成首次認領。
+- **frpc 意外退出**　監看程序會沿用記憶體中的設定，30 秒後重試，失敗時逐次加倍，最長等 600 秒。
+- **連線狀態**　HA 每 30 秒輪詢狀態。本機 frpc 仍在執行但平台暫時無法回應時，狀態可能是「未知」，網址仍可顯示。這時無法確認連線或撤銷結果。
+- **平台撤銷**　若平台回報待撤銷（`woow_revoke_pending`）、綁定不再是 `claimed`、通道類型變更，或先前記錄的 `bound_at` 改變或消失，HA 會要求停止 frpc，確認停止後清空隧道網址。未能確認停止時，這次更新會失敗。即使後續輪詢回報已連線，整合仍會重試停止，不會自動重新認領。
+- **移除與換機**　移除已配對的設定項時，只有本機 HA 的 `instance_uid` 與記錄相符，才會嘗試向平台解除綁定。完整還原備份可能沿用同一識別碼。換機前請在原機移除整合，再到平台確認綁定已解除、舊連線已中止。原機離線或移除時平台無法連線，請管理員在平台解除綁定並確認舊憑證失效。
 
 ### 相容性與測試
 
-舊有 Cloudflare 設定仍使用 cloudflared。Woow 的智慧家庭配對使用 `POST /api/smarthome/homes/{id}/woow-config`。重啟帶 `resume_only=1`，平台須在同一筆交易檢查持有人。移除時用原裝置識別碼呼叫 DELETE。受保護的訪客登入、Security Access 的平台代管路由和 Cloudflare 私有連線分別驗收。裝置端不會把 Woow 設定交給 cloudflared。
+舊有 Cloudflare 設定仍使用 cloudflared。Woow 的智慧家庭配對使用 `POST /api/smarthome/homes/{id}/woow-config`。平台須在處理重連的同一筆交易檢查持有人。解綁以原裝置識別碼向同一路徑送出 `DELETE`。受保護的訪客登入、Security Access 的平台代管路由和 Cloudflare 私有連線分別驗收。裝置端不會把 Woow 設定交給 cloudflared。
 
-本機可用 `python -B scripts/test_woow_config.py` 測試協定。程序測試可在 Linux 設定 `WOOW_FRPC_TEST_ARCHIVE` 為已下載的官方 Linux amd64 封裝，再執行 `python -B scripts/test_watchdog.py`。未提供檔案時會跳過一項真實執行檔測試，其餘案例仍會執行。
+本機可用 `python -B scripts/test_woow_config.py` 測試配對、重連、解綁，以及拒絕額外攝影機代理的行為。這些測試使用模擬回應，不驗證影像播放。程序測試可在 Linux 設定 `WOOW_FRPC_TEST_ARCHIVE` 為已下載的官方 Linux amd64 封裝，再執行 `python -B scripts/test_watchdog.py`。未提供檔案時會跳過一項真實執行檔測試，其餘案例仍會執行。
 
 ## Home Assistant 反向代理設定
 
-cloudflared 以本機 Home Assistant 為來源時，必須明確允許本機反向代理；`localhost` 可能使用 IPv4 或 IPv6。
+Woow Tunnel 使用固定的 IPv4 回送位址，代理來源為 `127.0.0.1/32`，HA 須監聽本機 HTTP 8123。舊有 cloudflared 若連到 `localhost`，可能使用 IPv4 或 IPv6。請只信任實際使用的代理位址。
 
 ### HA 2026.8 以上
 
-到 **設定 → 系統 → 網路 → HTTP 伺服器**，開啟信任 `X-Forwarded-For`，在信任代理填入 `127.0.0.1/32` 與 `::1/128`。保留目前連接埠（新版 HAOS 預設為 80），儲存後 HA 會重啟。確認內外網均可連線後，在五分鐘內確認新設定，否則 HA 會自動回復。
+到 **設定 → 系統 → 網路 → HTTP 伺服器**，開啟信任 `X-Forwarded-For`，在信任代理填入 `127.0.0.1/32`。若 cloudflared 也透過 IPv6 連入，再加上 `::1/128`。保留目前連接埠，儲存後 HA 會重啟。確認內外網均可連線後，在五分鐘內確認新設定，否則 HA 會自動回復。
 
 此版本已有 HTTP 設定儲存時，新增 YAML 區段不會覆蓋目前設定；請使用介面。詳見 [Home Assistant 官方 HTTP 說明](https://www.home-assistant.io/integrations/http/)。
 
@@ -38,7 +48,7 @@ http:
   use_x_forwarded_for: true
   trusted_proxies:
     - 127.0.0.1/32
-    - ::1/128
+    # - ::1/128  # 僅在 cloudflared 使用 IPv6 回送位址時加入
 ```
 
 合併到既有 `http:` 區段後依 HA 提示重啟。來源使用其他容器／位址時，應改成
@@ -58,7 +68,9 @@ http:
 stub，child／PID／signal／lock／取消則是真OS操作。完整原生 HA 故障驗收仍需
 在隔離實例進行。
 
-## Smart Home 自動撤權（access_revision）
+## Cloudflare Smart Home 自動撤權（access_revision）
+
+Woow Tunnel 依上方「重連與撤銷」的綁定狀態處理撤銷，不使用 `access_revision`。
 
 平台在 Cloudflare Access 收緊某條受保護 route（例如移除成員）後，會把 home
 狀態的 `access_revision` 往前推。HA 只在**成功**的 Smart Home 狀態輪詢讀這個
@@ -73,7 +85,7 @@ tunnel status sensor 會帶 `access_revision`、`access_revision_applied` 與
 舊平台不帶欄位或型別不對時完全不動作，attributes 維持原樣。
 
 限制：平台連不上時 HA 看不到新版本（沒有 lease）；撤權結果不回報平台；
-Security Access 尚未接上；斷線後若新 connector 起不來，需手動 `start_tunnel`
+斷線後若新 connector 起不來，需手動 `start_tunnel`
 或重載整合。`cutoff_verified` 只代表本機舊 connector 已退出，不代表 Cloudflare
 端全域撤銷。
 
@@ -133,7 +145,7 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv-watchdog/bin/python -B scripts/test_watch
 Use this runner instead of collecting `watchdog_tests` directly from the
 integration root: direct collection imports the entire HA integration. The
 runner copies the unchanged tests to a temporary directory and loads this
-checkout's `cloudflared_manager.py` and `access_revocation.py`. It exercises real processes, signals,
+checkout's `cloudflared_manager.py`, `frpc_manager.py` and `access_revocation.py`. It exercises real processes, signals,
 locks and cancellation with synthetic credentials and stubbed HA wiring.
 It does not establish native HA integration, live Cloudflare, or production
 acceptance; those remain separate tests.

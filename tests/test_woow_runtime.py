@@ -171,3 +171,42 @@ async def test_readback_ends_old_connector_and_removes_url(hass, change):
         assert coord.binding_released and not disconnected.is_connected
         assert disconnected.subdomain_url == ""
     manager.stop_tunnel.assert_awaited()
+
+
+async def test_woow_retries_unconfirmed_stop_after_bound_at_disappears(hass):
+    """An old connected reply cannot cancel an outstanding stop request."""
+    from homeassistant.helpers.update_coordinator import UpdateFailed
+    from custom_components.woow_paas_smart_home.const import TunnelStatus
+    from custom_components.woow_paas_smart_home.coordinator import TunnelCoordinator
+
+    entry = MagicMock(data={"transport": "woow_tunnel"}, entry_id="t")
+    api = AsyncMock()
+    manager = MagicMock(is_running=True)
+    manager.stop_tunnel = AsyncMock(return_value=False)
+    coord = TunnelCoordinator(hass, api_client=api, tunnel_manager=manager,
+                              config_entry=entry, instance_id=6, subdomain=HOST)
+    claimed = {"transport": "woow_tunnel", "state": "active", "binding_state": "claimed",
+               "tunnel_status": "connected", "access_revision": 3}
+    initial = {**claimed, "bound_at": "2026-12-17T09:14:11"}
+    api.get_home_status.side_effect = [initial, {**initial, "access_revision": 4}, claimed, initial]
+
+    # Cloudflare revision changes alone do not reset a Woow connector.
+    for _ in range(2):
+        coord.data = await coord._async_update_data()
+        assert coord.data.is_connected
+        assert coord.access_revision_attributes is None
+    manager.stop_tunnel.assert_not_awaited()
+    manager.reset_tunnel.assert_not_called()
+
+    with pytest.raises(UpdateFailed):
+        await coord._async_update_data()
+    assert coord.binding_released
+    manager.stop_tunnel.assert_awaited_once()
+
+    manager.is_running = False
+    manager.stop_tunnel.return_value = True
+    final = await coord._async_update_data()
+    assert manager.stop_tunnel.await_count == 2
+    assert final.status == TunnelStatus.DISCONNECTED
+    assert not final.subdomain_url and coord.binding_released
+    manager.start_tunnel.assert_not_called()
