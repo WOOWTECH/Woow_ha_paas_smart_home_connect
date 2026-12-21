@@ -23,7 +23,7 @@ on:
     - cron: "23 */8 * * *"
 
 concurrency:
-  group: mirror-to-github
+  group: mirror-to-github-v2
   cancel-in-progress: false
 
 jobs:
