@@ -265,6 +265,46 @@ def test_invalid_replacement_and_stop_during_retry(installed, context):
     asyncio.run(scenario())
 
 
+def test_stop_during_watchdog_spawn_reaps_replacement(installed, monkeypatch):
+    """A stop after revocation must also cover a restart already in flight."""
+    manager, _ = installed
+    spawn = manager._spawn
+
+    async def scenario():
+        spawned, release = asyncio.Event(), asyncio.Event()
+
+        async def pause_replacement(config):
+            await spawn(config)
+            spawned.set()
+            await release.wait()
+
+        try:
+            assert await manager.ensure_binary()
+            assert await manager.start_tunnel(CONFIG)
+            watcher = manager._watchdog_task
+            monkeypatch.setattr(manager, "_spawn", pause_replacement)
+            first = manager._process
+            first.kill()
+            await first.wait()
+            await asyncio.wait_for(spawned.wait(), 5)
+            replacement = manager._process
+            assert replacement is not first and manager.is_running
+
+            stop = asyncio.create_task(manager.stop_tunnel())
+            await asyncio.sleep(0)
+            assert not stop.done()
+            release.set()
+            assert await asyncio.wait_for(stop, 5)
+            assert replacement.returncode is not None
+            assert watcher.done() and not manager.has_cutoff_target
+            assert not manager.hass.bus.listeners
+        finally:
+            release.set()
+            await manager.stop_tunnel()
+
+    asyncio.run(scenario())
+
+
 def test_cancel_during_spawn_retains_ownership(installed, monkeypatch):
     manager, _ = installed
     spawn = asyncio.create_subprocess_exec

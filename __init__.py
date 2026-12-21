@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -158,6 +159,11 @@ def _uses_woow(entry: WoowConfigEntry) -> bool:
     """Select the persisted transport. Only older entries omit it."""
     transport = entry.data.get(CONF_TRANSPORT, TRANSPORT_CLOUDFLARE)
     product = entry.data.get(CONF_PRODUCT_TYPE, PRODUCT_SMART_HOME)
+    if ("woow_binding" in entry.data or "woow_claim_pending" in entry.data) and (
+        transport != TRANSPORT_WOOW_TUNNEL
+        or entry.data.get("woow_binding") != _woow_claim_target(entry)
+    ):
+        raise ConfigEntryError("Woow Tunnel claim target changed")
     if transport == TRANSPORT_CLOUDFLARE:
         return False
     if transport != TRANSPORT_WOOW_TUNNEL or product != PRODUCT_SMART_HOME:
@@ -165,13 +171,37 @@ def _uses_woow(entry: WoowConfigEntry) -> bool:
     return True
 
 
+def _woow_claim_target(entry: WoowConfigEntry) -> dict[str, object]:
+    """Keep the original local destination and identity across HA restarts."""
+    return {
+        "entry_id": entry.entry_id,
+        "origin": API_BASE_URL,
+        "home_id": entry.data.get(CONF_HOME_ID),
+        "instance_uid": entry.data.get(CONF_INSTANCE_UID),
+    }
+
+
+def _woow_holder(entry: WoowConfigEntry) -> str:
+    """Use one stable public binding label per new entry, never a response value."""
+    uid = entry.data.get(CONF_INSTANCE_UID)
+    if not isinstance(uid, str) or not uid:
+        raise ConfigEntryError("Missing installation identity")
+    if "woow_binding" not in entry.data:
+        # Previously paired entries predate entry-specific labels. Never try both.
+        if entry.data.get("woow_paired") and "woow_claim_pending" not in entry.data:
+            return uid
+        raise ConfigEntryError("Missing Woow Tunnel binding identity")
+    if not isinstance(entry.entry_id, str) or not entry.entry_id:
+        raise ConfigEntryError("Missing config entry identity")
+    label = f"woow-ha-v1\0{uid}\0{entry.entry_id}".encode()
+    return "ha1_" + hashlib.sha256(label).hexdigest()[:60]
+
+
 async def _woow_settings(
     entry: WoowConfigEntry, client: WoowPaasApiClient, *, resume: bool
 ) -> tuple[str, str]:
     """Get a fresh in-memory config. Never retry a resume as a claim."""
-    uid = entry.data.get(CONF_INSTANCE_UID)
-    if not uid:
-        raise ConfigEntryError("Woow Tunnel requires an installation identity")
+    uid = _woow_holder(entry)
     home_id = entry.data[CONF_HOME_ID]
     try:
         if resume:
@@ -235,6 +265,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         if _uses_woow(entry):
             if runtime_data.coordinator.binding_released:
                 raise HomeAssistantError("Woow Tunnel was released. Pair this home again.")
+            current_uid, _ = await async_instance_identity(hass)
+            if current_uid != entry.data.get(CONF_INSTANCE_UID):
+                raise HomeAssistantError("Woow Tunnel installation changed")
             await _cancel_initial_start(runtime_data)
             tunnel_token, _ = await _woow_settings(entry, runtime_data.api_client, resume=True)
         else:
@@ -417,6 +450,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: WoowConfigEntry) -> bool
     # 名字漂動。
     this_uid, this_label = await async_instance_identity(hass)
     bound_uid = entry.data.get(CONF_INSTANCE_UID)
+    if is_woow and not bound_uid:
+        raise ConfigEntryError("Woow Tunnel requires the original installation identity")
     if not bound_uid:
         hass.config_entries.async_update_entry(
             entry,
@@ -440,12 +475,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: WoowConfigEntry) -> bool
         if hass.config.api is None or hass.config.api.port != 8123 or hass.config.api.use_ssl:
             raise ConfigEntryError("Woow Tunnel requires local Home Assistant HTTP on port 8123")
         tunnel_manager = FrpcManager(hass, entry.entry_id)
-        woow_config, subdomain = await _woow_settings(
-            entry, api_client, resume=bool(entry.data.get("woow_paired"))
-        )
+        # A POST may commit even if its response is lost or rejected. Remember
+        # the attempt before awaiting it, without treating it as a valid pairing.
+        resume = bool(entry.data.get("woow_paired")) or "woow_claim_pending" in entry.data
+        if not resume:
+            pending = {k: v for k, v in entry.data.items()
+                       if k not in (CONF_TUNNEL_TOKEN, CONF_TUNNEL_ID, "client_config")}
+            pending["woow_binding"] = _woow_claim_target(entry)
+            pending["woow_claim_pending"] = True
+            hass.config_entries.async_update_entry(entry, data=pending)
+        woow_config, subdomain = await _woow_settings(entry, api_client, resume=resume)
         # No connector secrets in HA storage, logs, sensors or service responses.
         new_data = {k: v for k, v in entry.data.items()
                     if k not in (CONF_TUNNEL_TOKEN, CONF_TUNNEL_ID, "client_config")}
+        new_data.pop("woow_claim_pending", None)
         new_data["woow_paired"] = True
         if new_data != entry.data:
             hass.config_entries.async_update_entry(entry, data=new_data)
@@ -618,7 +661,8 @@ async def async_remove_entry(
         for e in hass.config_entries.async_entries(DOMAIN)
         if e.entry_id != entry.entry_id
     ]
-    if entry.data.get(CONF_TRANSPORT) == TRANSPORT_WOOW_TUNNEL:
+    if (entry.data.get(CONF_TRANSPORT) == TRANSPORT_WOOW_TUNNEL
+            or "woow_claim_pending" in entry.data or "woow_binding" in entry.data):
         await FrpcManager(hass, entry.entry_id).cleanup_binary()
     elif not remaining:
         tunnel_manager = CloudflaredManager(hass)
@@ -656,12 +700,15 @@ async def _async_release_platform_binding(
         client = WoowPaasApiClient(OAuth2Session(hass, entry, implementation),
                                    API_BASE_URL)
         if _uses_woow(entry):
-            if not entry.data.get("woow_paired") or not instance_uid:
+            # DELETE also verifies the current holder under the platform lock.
+            if not instance_uid or not (
+                entry.data.get("woow_paired") or "woow_claim_pending" in entry.data
+            ):
                 return
             current_uid, _ = await async_instance_identity(hass)
             if current_uid != instance_uid:
                 return
-            await client.release_woow_config(instance_id, instance_uid)
+            await client.release_woow_config(instance_id, _woow_holder(entry))
         elif product_type == PRODUCT_SECURITY_ACCESS:
             await client.release_access_tunnel_binding(instance_id, instance_uid)
         else:
