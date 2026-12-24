@@ -150,6 +150,7 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
         self._service_kind: str | None = None
         self._onboarding_task: asyncio.Task[None] | None = None
         self._onboarding_home: dict[str, Any] | None = None
+        self._onboarding_error: str | None = None
         # True once the user picked the service from a list: the platform then lets a new
         # entry take over a service that an older installation still holds.
         self._claim_confirmed = False
@@ -604,14 +605,22 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
             try:
                 self._onboarding_task.result()
             except InsufficientRoleError:
-                return self.async_abort(reason=ERR_INSUFFICIENT_ROLE)
+                self._onboarding_error = ERR_INSUFFICIENT_ROLE
             except AuthenticationError:
-                return self.async_abort(reason=ERR_INVALID_AUTH)
-            except (ApiError, aiohttp.ClientError, TimeoutError):
-                return self.async_abort(reason='onboarding_failed')
-            except (KeyError, TypeError, ValueError):
-                _LOGGER.exception('Invalid onboarding response')
-                return self.async_abort(reason=ERR_UNKNOWN)
+                self._onboarding_error = ERR_INVALID_AUTH
+            except (ApiError, aiohttp.ClientError, TimeoutError) as err:
+                # str(), never repr(): the repr of an aiohttp response error holds
+                # the request headers, and the access token with them.
+                _LOGGER.warning(
+                    'Setup did not finish: %s: %s', type(err).__name__, str(err)[:200])
+                self._onboarding_error = 'onboarding_failed'
+            except Exception:
+                # Malformed replies and anything else: the progress step must
+                # still end, or the dialog spins.
+                _LOGGER.exception('Unexpected error during onboarding')
+                self._onboarding_error = ERR_UNKNOWN
+            # A progress step may only end in "progress done": aborting here drops
+            # the flow without telling the frontend, which then spins forever.
             return self.async_show_progress_done(next_step_id='onboarding_finish')
         return self.async_show_progress(
             step_id='onboarding', progress_action='prepare_service',
@@ -640,12 +649,20 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
                 return
             self._onboarding_home = self._homes[0]
         home = self._onboarding_home
-        if _transport(home) != TRANSPORT_CLOUDFLARE:
+        transport = _transport(home)
+        # A Woow Tunnel home that was just ordered is not set up yet: the platform
+        # answers the order first. Judged by that answer, the first pairing would
+        # always be refused as not ready, so wait here too (but never "prepare").
+        if transport != TRANSPORT_CLOUDFLARE and not (
+            transport == TRANSPORT_WOOW_TUNNEL
+            and home.get('state') in ('pending', 'provisioning')
+        ):
             return
         if (home.get('subscription') or {}).get('trial_expired'):
             return  # The next step explains paid activation without reconnecting.
-        await self._async_api_request(
-            'POST', f"{API_PATH_ONBOARDING}/homes/{home['id']}/prepare")
+        if transport == TRANSPORT_CLOUDFLARE:
+            await self._async_api_request(
+                'POST', f"{API_PATH_ONBOARDING}/homes/{home['id']}/prepare")
         async with asyncio.timeout(300):
             while True:
                 path = API_PATH_HOME.format(home_id=home["id"])
@@ -657,7 +674,7 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
                     != self._selected_workspace_id
                 ):
                     raise ApiError(409, "home_mismatch")
-                if _transport(ready) != TRANSPORT_CLOUDFLARE or ready["state"] == "active":
+                if _transport(ready) != transport or ready["state"] == "active":
                     self._onboarding_home = _without_connector_secrets(ready)
                     return
                 if ready['state'] in ('suspended', 'deleting'):
@@ -668,6 +685,8 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
 
     async def async_step_onboarding_finish(self, user_input=None) -> ConfigFlowResult:
         self._onboarding_task = None
+        if self._onboarding_error:
+            return self.async_abort(reason=self._onboarding_error)
         if self._onboarding_home is None:
             return await self.async_step_select_home()
         home = self._onboarding_home
