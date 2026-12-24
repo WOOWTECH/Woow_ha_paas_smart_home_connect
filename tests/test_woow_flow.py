@@ -1,5 +1,6 @@
 """Smart Home selection is read-only for Woow. Setup owns the actual pairing."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
@@ -189,3 +190,137 @@ async def test_reauth_only_updates_oauth_fields(flow, monkeypatch):
         "auth_implementation": DOMAIN, "token": {"access_token": "new"},
     })
     flow._async_api_request.assert_not_awaited()
+
+
+NEW_HOME = "/api/smarthome/homes/3"
+
+
+def _first_order(state):
+    """HA's order is answered before the platform has set the new home up."""
+    return [
+        {"created": True, "workspace": {"id": 2, "name": "Workspace"},
+         "homes": [{**HOME, "state": state}]},
+        {"homes": [WOOW]},  # the list is where the transport comes from
+    ]
+
+
+@pytest.mark.parametrize("state", ["pending", "provisioning"])
+async def test_first_order_from_ha_pairs_without_adding_twice(flow, monkeypatch, state):
+    monkeypatch.setattr(cf.asyncio, "sleep", AsyncMock())
+    flow.hass.async_create_task = asyncio.create_task
+    home = {**WOOW, "state": state, "workspace_id": 2, "setup_requested": True}
+    flow._async_api_request.side_effect = [
+        *_first_order(state),
+        {"home": home},
+        {"home": {**home, "state": "error"}},  # a retry is still queued
+        {"home": {**home, "state": "active", "setup_requested": False}},
+    ]
+    assert (await flow.async_step_onboarding())["type"] == "progress"
+    await flow._onboarding_task
+    assert (await flow.async_step_onboarding())["type"] == "progress_done"
+    # Pairing stays a deliberate choice of the home.
+    assert (await flow.async_step_onboarding_finish())["step_id"] == "select_home"
+    entry = await flow.async_step_select_home({"home": "3"})
+    assert entry.get("reason") is None
+    assert entry["data"][CONF_TRANSPORT] == TRANSPORT_WOOW_TUNNEL
+    assert entry["data"]["subdomain"] == "demo"
+    # Only reads while waiting: a Woow Tunnel home is never "prepared".
+    assert [c.args for c in flow._async_api_request.await_args_list] == [
+        ("POST", "/api/smarthome/onboarding"), ("GET", LIST),
+        ("GET", NEW_HOME), ("GET", NEW_HOME), ("GET", NEW_HOME)]
+
+
+@pytest.mark.parametrize("outcome", [
+    {"state": "error", "setup_requested": False},
+    {"state": "suspended"},
+    {"state": "deleting"},
+    {"workspace_id": 9},
+    {"id": 4},
+])
+async def test_new_home_that_cannot_get_ready_is_never_offered(flow, monkeypatch, outcome):
+    monkeypatch.setattr(cf.asyncio, "sleep", AsyncMock())
+    flow.hass.async_create_task = asyncio.create_task
+    flow._async_api_request.side_effect = [
+        *_first_order("pending"), {"home": {**WOOW, "workspace_id": 2, **outcome}},
+    ]
+    assert (await flow.async_step_onboarding())["type"] == "progress"
+    await asyncio.wait([flow._onboarding_task])
+    assert (await flow.async_step_onboarding())["type"] == "progress_done"
+    assert (await flow.async_step_onboarding_finish())["reason"] == "onboarding_failed"
+    assert flow._async_api_request.await_count == 3
+
+
+async def test_new_home_that_stays_pending_ends_the_setup(flow, monkeypatch):
+    real_sleep, real_timeout = asyncio.sleep, asyncio.timeout
+    monkeypatch.setattr(cf.asyncio, "sleep", lambda _seconds: real_sleep(0))
+    monkeypatch.setattr(cf.asyncio, "timeout", lambda _seconds: real_timeout(0.05))
+    flow.hass.async_create_task = asyncio.create_task
+    answers = iter(_first_order("pending"))
+    pending = {"home": {**WOOW, "state": "pending", "workspace_id": 2}}
+
+    async def request(*_args, **_kwargs):
+        await real_sleep(0)
+        return next(answers, pending)
+
+    flow._async_api_request.side_effect = request
+    assert (await flow.async_step_onboarding())["type"] == "progress"
+    await asyncio.wait([flow._onboarding_task])
+    assert (await flow.async_step_onboarding())["type"] == "progress_done"
+    assert (await flow.async_step_onboarding_finish())["reason"] == "onboarding_failed"
+
+
+async def test_expired_trial_home_is_not_waited_for(flow):
+    flow._onboarding_home = {**WOOW, "state": "pending", "subscription": {"trial_expired": True}}
+    await flow._async_onboard()
+    assert (await flow.async_step_onboarding_finish())["reason"] == "trial_expired"
+    flow._async_api_request.assert_not_awaited()
+
+
+async def test_new_member_without_a_workspace_pairs_on_the_first_try(flow, monkeypatch):
+    """The whole first run inside HA: the order also creates the workspace."""
+    monkeypatch.setattr(cf.asyncio, "sleep", AsyncMock())
+    flow.hass.async_create_task = asyncio.create_task
+    flow._selected_workspace_id = flow._selected_workspace_name = None
+    home = {**WOOW, "state": "pending", "workspace_id": 2, "setup_requested": True}
+    flow._async_api_request.side_effect = [
+        {"workspaces": [], "has_memberships": False},
+        *_first_order("pending"),
+        {"home": home},
+        {"home": {**home, "state": "active", "setup_requested": False,
+                  "client_config": "private", "tunnel_token": "private"}},
+    ]
+    result = await flow.async_oauth_create_entry(
+        {"auth_implementation": DOMAIN, "token": {"access_token": "oauth"}})
+    assert result["type"] == "progress"
+    await flow._onboarding_task
+    assert (await flow.async_step_onboarding())["type"] == "progress_done"
+    assert (await flow.async_step_onboarding_finish())["step_id"] == "select_home"
+    assert "private" not in repr(flow._homes)
+    entry = await flow.async_step_select_home({"home": "3"})
+    assert entry.get("reason") is None
+    assert entry["data"][CONF_TRANSPORT] == TRANSPORT_WOOW_TUNNEL
+    assert entry["data"]["workspace_id"] == 2
+
+
+@pytest.mark.parametrize("change", [
+    {"state": "suspended"},
+    {"state": "error"},
+    {"state": "pending", "transport": "other"},
+])
+async def test_only_a_woow_home_still_being_set_up_is_waited_for(flow, change):
+    flow._onboarding_home = {**WOOW, **change}
+    await flow._async_onboard()
+    flow._async_api_request.assert_not_awaited()
+
+
+async def test_cloudflare_wait_ends_when_the_home_is_served_by_woow_tunnel(flow, monkeypatch):
+    monkeypatch.setattr(cf.asyncio, "sleep", AsyncMock())
+    flow._onboarding_home = {**HOME, "state": "pending"}
+    flow._async_api_request.side_effect = [
+        {"home": {**HOME, "state": "pending"}},  # prepare
+        {"home": {**WOOW, "state": "pending", "workspace_id": 2}},
+    ]
+    await flow._async_onboard()
+    assert flow._async_api_request.await_count == 2
+    # Still a deliberate choice, never an automatic Woow pairing.
+    assert (await flow.async_step_onboarding_finish())["step_id"] == "select_home"
