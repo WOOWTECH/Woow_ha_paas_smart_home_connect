@@ -14,6 +14,8 @@ import aiohttp
 import pytest
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import EVENT_DATA_ENTRY_FLOW_PROGRESSED
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 
 from custom_components.woow_paas_smart_home import config_flow as cf
 from custom_components.woow_paas_smart_home.const import API_BASE_URL, DOMAIN
@@ -201,3 +203,35 @@ async def test_closing_the_dialog_stops_the_polling(hass, platform):
     asked = len(platform.calls)
     await asyncio.sleep(0.02)
     assert len(platform.calls) == asked
+
+
+async def test_a_cancelled_wait_is_not_reported_as_a_failed_setup(hass, platform):
+    flow_id, _told = await _wait_screen(hass)
+    flow = hass.config_entries.flow._progress[flow_id]
+    task = flow._onboarding_task
+    task.cancel()
+    while not task.done():
+        await asyncio.sleep(0)
+    with pytest.raises(asyncio.CancelledError):
+        await hass.config_entries.flow.async_configure(flow_id)
+    assert flow._onboarding_error is None
+    hass.config_entries.flow.async_abort(flow_id)
+
+
+async def test_an_unforeseen_error_is_logged(hass, platform, caplog):
+    platform.details = [RuntimeError("unforeseen")]
+    result = await _after_the_wait(hass, *await _wait_screen(hass))
+    assert result["reason"] == "unknown"
+    assert "Unexpected error during onboarding" in caplog.text
+
+
+async def test_the_log_names_a_failed_wait_but_never_the_token(hass, platform, caplog):
+    """An aiohttp error carries the request it failed on, token included."""
+    url = URL(f"{API_BASE_URL}/api/smarthome/homes/3")
+    headers = CIMultiDictProxy(CIMultiDict({"Authorization": "Bearer SYNTHETIC-TOKEN"}))
+    platform.details = [aiohttp.ContentTypeError(
+        aiohttp.RequestInfo(url, "GET", headers, url), (), status=200,
+        message="unexpected mimetype: text/html")]
+    await _assert_message(hass, "onboarding_failed")
+    assert "Setup did not finish: ContentTypeError: 200" in caplog.text
+    assert "SYNTHETIC-TOKEN" not in caplog.text

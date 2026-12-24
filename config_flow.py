@@ -608,7 +608,11 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
                 self._onboarding_error = ERR_INSUFFICIENT_ROLE
             except AuthenticationError:
                 self._onboarding_error = ERR_INVALID_AUTH
-            except (ApiError, aiohttp.ClientError, TimeoutError):
+            except (ApiError, aiohttp.ClientError, TimeoutError) as err:
+                # str(), never repr(): the repr of an aiohttp response error holds
+                # the request headers, and the access token with them.
+                _LOGGER.warning(
+                    'Setup did not finish: %s: %s', type(err).__name__, str(err)[:200])
                 self._onboarding_error = 'onboarding_failed'
             except Exception:
                 # Malformed replies and anything else: the progress step must
