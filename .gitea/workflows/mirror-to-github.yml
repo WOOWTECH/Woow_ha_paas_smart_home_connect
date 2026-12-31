@@ -22,8 +22,11 @@ on:
   schedule:
     - cron: "23 */8 * * *"
 
+# group 名稱的尾碼：Gitea 有時在 job 成功結束後，仍把那個 run 留在 in_progress。它會一直
+# 佔住 group，後面的 run 都停在 waiting。v2 從 2026-12-26 起被 run 65875 佔住，所以改成
+# v3。再發生時把尾碼加 1。追蹤在 woow-machines-operator#205。
 concurrency:
-  group: mirror-to-github-v2
+  group: mirror-to-github-v3
   cancel-in-progress: false
 
 jobs:
