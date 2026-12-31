@@ -22,8 +22,11 @@ on:
   schedule:
     - cron: "23 */8 * * *"
 
+# group 名稱的尾碼：Gitea 有時在 job 成功結束後，仍把那個 run 留在 in_progress。它會一直
+# 佔住 group，後面的 run 都停在 waiting。v2 從 2026-12-26 起被 run 65875 佔住，所以改成
+# v3。再發生時把尾碼加 1。追蹤在 woow-machines-operator#205。
 concurrency:
-  group: mirror-to-github-v2
+  group: mirror-to-github-v3
   cancel-in-progress: false
 
 jobs:
@@ -33,6 +36,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      # git fetch 放在這一步：掃到的才會等於下一步推出去的，推送前不要再 fetch 一次。
+      - name: Scan for secrets before pushing
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          bash .gitea/secret-scan/scan.sh
 
       - name: Push main and tags to GitHub
         env:
@@ -55,7 +65,6 @@ jobs:
           printf '%s\n' "$GITHUB_HOST_KEY" > ~/.ssh/known_hosts_github
           export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/gh_mirror -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts_github -o StrictHostKeyChecking=yes"
 
-          git fetch --tags --force origin
           git remote add github "$GITHUB_MIRROR"
           git push github "refs/remotes/origin/main:refs/heads/main"
           git push github --tags
