@@ -33,8 +33,8 @@ SECRET = "synthetic_only-0123456789="
 NAME = "paas-sm-1234abcd-deadbeef"
 
 
-def fixture(origin=PROD):
-    domain = "stg-sm.woowtech.io" if origin == STG else "wt-sm.woowtech.io"
+def fixture(origin=PROD, domain="wt-sm.woowtech.io"):
+    domain = "stg-sm.woowtech.io" if origin == STG else domain
     server = NAME.replace("paas-", "paas-stg-") if origin == STG else NAME
     addr = f"{server}.{domain}"
     return {
@@ -79,6 +79,27 @@ class TestConfig(unittest.TestCase):
             self.assertRaises(ValueError),
         ):
             config.validate_response(fixture(STG))
+
+    def test_production_accepts_old_and_new_domain(self):
+        for domain in ("wt-sm.woowtech.io", "sm.woowtech.io"):
+            data = fixture(PROD, domain)
+            with self.subTest(domain=domain), patch.object(const, "API_BASE_URL", PROD):
+                self.assertEqual(config.validate_response(data), data)
+                # Every field must use the same domain.
+                other = "sm.woowtech.io" if domain.startswith("wt-") else "wt-sm.woowtech.io"
+                for key in ("server_addr", "public_url"):
+                    mixed = {**data, key: fixture(PROD, other)[key]}
+                    with self.assertRaises(ValueError):
+                        config.validate_response(mixed)
+            with patch.object(const, "API_BASE_URL", STG), self.assertRaises(ValueError):
+                config.validate_response(data)
+        text = fixture(PROD, "sm.woowtech.io")["client_config"]
+        for bad in ("sa.woowtech.io", "x-sm.woowtech.io", "a.sm.woowtech.io", "sm.woowtech.io.invalid"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                config.validate_config(text.replace("sm.woowtech.io", bad))
+        # A staging server name never pairs with a production domain.
+        with self.assertRaises(ValueError):
+            config.validate_config(text.replace("paas-sm-", "paas-stg-sm-", 1))
 
     def test_only_original_toml(self):
         text = fixture()["client_config"]

@@ -11,7 +11,7 @@ from . import const
 # accept alternate syntax or directives interpreted differently by the client.
 # Only the staging server (not the proxy or public host) adds "stg-" to its name.
 _CONFIG = re.compile(
-    r'''serverAddr = "(?P<server>paas-(?P<stage>stg-)?(?P<home>sm-[0-9a-f]{8}-[0-9a-f]{8})\.(?P<domain>(?(stage)stg|wt)-sm\.woowtech\.io))"
+    r'''serverAddr = "(?P<server>paas-(?P<stage>stg-)?(?P<home>sm-[0-9a-f]{8}-[0-9a-f]{8})\.(?P<domain>(?(stage)stg-sm|(?:wt-)?sm)\.woowtech\.io))"
 serverPort = 443
 auth\.method = "token"
 auth\.token = "[A-Za-z0-9_=-]{16,256}"
@@ -30,9 +30,11 @@ localPort = 8123
 requestHeaders\.set\.x-forwarded-proto = "https"
 '''
 )
+# Production is moving from wt-sm to sm (woow-machines-operator#202). Accept both
+# until every home has been migrated, then drop wt-sm.
 _DOMAINS = {
-    "https://stg.woowtech.io": "stg-sm.woowtech.io",
-    "https://aiot.woowtech.io": "wt-sm.woowtech.io",
+    "https://stg.woowtech.io": ("stg-sm.woowtech.io",),
+    "https://aiot.woowtech.io": ("sm.woowtech.io", "wt-sm.woowtech.io"),
 }
 _FIELDS = {"transport", "client_config", "server_addr", "server_port", "protocol", "public_url"}
 _INVALID = "Invalid Woow Tunnel configuration"
@@ -62,7 +64,7 @@ def validate_response(data: dict) -> dict:
         raise ValueError(_INVALID)
     match = _match(data["client_config"])
     if (
-        match["domain"] != _DOMAINS.get(const.API_BASE_URL)
+        match["domain"] not in _DOMAINS.get(const.API_BASE_URL, ())
         or data["transport"] != const.TRANSPORT_WOOW_TUNNEL
         or data["server_addr"] != match["server"]
         or type(data["server_port"]) is not int
